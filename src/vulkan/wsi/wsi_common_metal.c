@@ -360,6 +360,7 @@ struct wsi_metal_swapchain {
 
    struct wsi_metal_layer_blit_context *blit_context;
    struct wsi_metal_present_info *present_info;
+   void *layer_residency_set;
 
    uint32_t current_image_index;
 
@@ -870,10 +871,11 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
 
    wsi_metal_release_present_info(chain->present_info);
 
-   if (chain->base.wsi->metal.get_mtl4_command_queue) {
+   if (chain->layer_residency_set && chain->base.wsi->metal.get_mtl4_command_queue) {
       void *mtl4_queue = chain->base.wsi->metal.get_mtl4_command_queue(chain->base.device);
       if (mtl4_queue)
-         wsi_metal_layer_remove_queue_resident(chain->surface->pLayer, mtl4_queue);
+         wsi_metal_layer_remove_queue_resident(chain->layer_residency_set, mtl4_queue);
+      chain->layer_residency_set = NULL;
    }
 
    wsi_swapchain_finish(&chain->base);
@@ -969,7 +971,8 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    if (wsi_device->metal.get_mtl4_command_queue) {
       void *mtl4_queue = wsi_device->metal.get_mtl4_command_queue(chain->base.device);
       if (mtl4_queue)
-         wsi_metal_layer_make_queue_resident(metal_surface->pLayer, mtl4_queue);
+         chain->layer_residency_set =
+            wsi_metal_layer_make_queue_resident(metal_surface->pLayer, mtl4_queue);
    }
 
    uint32_t created_image_count = 0;
@@ -993,6 +996,13 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
 fail_init_images:
    for (uint32_t i = 0; i < created_image_count; i++)
       wsi_metal_destroy_image(chain, &chain->images[i]);
+
+   if (chain->layer_residency_set && wsi_device->metal.get_mtl4_command_queue) {
+      void *mtl4_queue = wsi_device->metal.get_mtl4_command_queue(chain->base.device);
+      if (mtl4_queue)
+         wsi_metal_layer_remove_queue_resident(chain->layer_residency_set, mtl4_queue);
+      chain->layer_residency_set = NULL;
+   }
 
    wsi_metal_release_present_info(chain->present_info);
 
