@@ -11,6 +11,8 @@
 
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
+#include <pthread.h>
+#include <stdlib.h>
 
 /* Only a place for the layer to live: mouse hits must fall through to the app's view. */
 @interface WSIMetalHostView : NSView
@@ -415,7 +417,26 @@ wsi_metal_layer_present(CAMetalDrawable **drawable_ptr)
    }
 }
 
-void
+#if defined(MAC_OS_VERSION_26_0) && __MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_26_0
+/* Swapchain recreation (vkCreateSwapchainKHR with oldSwapchain followed by
+ * vkDestroySwapchainKHR(oldSwapchain)) overlaps two swapchains on the same
+ * CAMetalLayer and MTL4CommandQueue. MTL4CommandQueue stores residency sets
+ * as a set (not reference-counted), so removing layer.residencySet when the
+ * old swapchain is destroyed would strip residency from the live replacement
+ * swapchain. Ref-count active (queue, residencySet) attachments here. */
+struct wsi_metal_queue_residency_entry {
+   void *queue;
+   id<MTLResidencySet> residency_set;
+   uint32_t refcount;
+};
+
+static pthread_mutex_t wsi_metal_residency_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct wsi_metal_queue_residency_entry *wsi_metal_residency_entries = NULL;
+static size_t wsi_metal_residency_count = 0;
+static size_t wsi_metal_residency_cap = 0;
+#endif
+
+void *
 wsi_metal_layer_make_queue_resident(const CAMetalLayer *metal_layer,
    void *mtl4_command_queue)
 {
@@ -423,21 +444,83 @@ wsi_metal_layer_make_queue_resident(const CAMetalLayer *metal_layer,
 #if defined(MAC_OS_VERSION_26_0) && __MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_26_0
    @autoreleasepool {
       id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)mtl4_command_queue;
-      [queue addResidencySet:metal_layer.residencySet];
-      [metal_layer.residencySet requestResidency];
+      if (metal_layer.device == nil)
+         ((CAMetalLayer *)metal_layer).device = queue.device;
+
+      id<MTLResidencySet> residency_set = metal_layer.residencySet;
+      if (residency_set == nil)
+         return NULL;
+
+      pthread_mutex_lock(&wsi_metal_residency_mutex);
+      for (size_t i = 0; i < wsi_metal_residency_count; i++) {
+         if (wsi_metal_residency_entries[i].queue == mtl4_command_queue &&
+             wsi_metal_residency_entries[i].residency_set == residency_set) {
+            wsi_metal_residency_entries[i].refcount++;
+            pthread_mutex_unlock(&wsi_metal_residency_mutex);
+            return (void *)residency_set;
+         }
+      }
+
+      if (wsi_metal_residency_count == wsi_metal_residency_cap) {
+         size_t new_cap = wsi_metal_residency_cap ? wsi_metal_residency_cap * 2 : 8;
+         struct wsi_metal_queue_residency_entry *new_entries =
+            realloc(wsi_metal_residency_entries,
+                    new_cap * sizeof(*new_entries));
+         if (new_entries) {
+            wsi_metal_residency_entries = new_entries;
+            wsi_metal_residency_cap = new_cap;
+         }
+      }
+
+      if (wsi_metal_residency_count < wsi_metal_residency_cap) {
+         wsi_metal_residency_entries[wsi_metal_residency_count++] =
+            (struct wsi_metal_queue_residency_entry){
+               .queue = mtl4_command_queue,
+               .residency_set = [residency_set retain],
+               .refcount = 1,
+            };
+         [queue addResidencySet:residency_set];
+         [residency_set requestResidency];
+         pthread_mutex_unlock(&wsi_metal_residency_mutex);
+         return (void *)residency_set;
+      }
+      pthread_mutex_unlock(&wsi_metal_residency_mutex);
    }
 #endif
+   return NULL;
 }
 
 void
-wsi_metal_layer_remove_queue_resident(const CAMetalLayer *metal_layer,
+wsi_metal_layer_remove_queue_resident(void *residency_set_ptr,
    void *mtl4_command_queue)
 {
 /* Metal4 was introduced in macOS26 */
 #if defined(MAC_OS_VERSION_26_0) && __MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_26_0
+   if (!residency_set_ptr || !mtl4_command_queue)
+      return;
+
    @autoreleasepool {
       id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)mtl4_command_queue;
-      [queue removeResidencySet:metal_layer.residencySet];
+      id<MTLResidencySet> residency_set = (id<MTLResidencySet>)residency_set_ptr;
+      id<MTLResidencySet> to_release = nil;
+
+      pthread_mutex_lock(&wsi_metal_residency_mutex);
+      for (size_t i = 0; i < wsi_metal_residency_count; i++) {
+         if (wsi_metal_residency_entries[i].queue == mtl4_command_queue &&
+             wsi_metal_residency_entries[i].residency_set == residency_set) {
+            if (--wsi_metal_residency_entries[i].refcount == 0) {
+               to_release = wsi_metal_residency_entries[i].residency_set;
+               wsi_metal_residency_entries[i] =
+                  wsi_metal_residency_entries[--wsi_metal_residency_count];
+               [queue removeResidencySet:to_release];
+            }
+            break;
+         }
+      }
+      pthread_mutex_unlock(&wsi_metal_residency_mutex);
+
+      if (to_release != nil)
+         [to_release release];
    }
 #endif
 }
