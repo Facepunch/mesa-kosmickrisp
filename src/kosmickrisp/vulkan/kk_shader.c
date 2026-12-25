@@ -1708,6 +1708,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
          pipeline_descriptor, vs->info.vs.sample_count);
    }
 
+   mtl_render_pipeline_descriptor_set_support_indirect_command_buffers(
+      pipeline_descriptor, !KK_DEBUG(NO_ICB));
    pipe->gfx.render =
       mtl_new_render_pipeline(device->mtl_compiler_handle, pipeline_descriptor);
    if (pipe->gfx.render == NULL)

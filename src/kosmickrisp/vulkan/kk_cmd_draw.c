@@ -11,6 +11,7 @@
 
 #include "kk_buffer.h"
 #include "kk_cmd_buffer.h"
+#include "kk_debug.h"
 #include "kk_format.h"
 #include "kk_image_view.h"
 #include "kk_physical_device.h"
@@ -1630,10 +1631,7 @@ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    uint32_t out_stride_el = out_stride / sizeof(uint32_t);
    uint32_t in_stride_el = data->indirect_command.stride / sizeof(uint32_t);
 
-   /* TODO_KOSMICKRISP: This can be accomplished more efficiently using device
-    * generated commands, constructing an indirect command buffer on the GPU
-    * which only contains the commands to run if the condition is true. For the
-    * time being, we apply predicates by zeroing out disabled indirect data */
+   /* Without an ICB, zero the indirect commands that fail the predicates. */
    struct kk_grid grid = kk_grid_1d(data->draw_count);
    for (uint32_t i = 0; i < data->predicate_count; i++) {
       uint64_t addr = data->predicate_addr[i];
@@ -2323,6 +2321,252 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
    return draw;
 }
 
+/* Encode surviving draws in the open render pass. The first invocation also
+ * writes the execution range, including when the count is zero. Metal ICB
+ * draws have no index buffer length, so clamp the index range here. */
+static const char kk_icb_msl[] =
+   "#include <metal_stdlib>\n"
+   "#include <metal_command_buffer>\n"
+   "using namespace metal;\n"
+   "struct kk_encode_args {\n"
+   "   command_buffer icb;\n"
+   "   ulong draws;\n"
+   "   ulong count;\n"
+   "   ulong condition;\n"
+   "   ulong range;\n"
+   "   ulong indices;\n"
+   "   uint index_count;\n"
+   "   uint index_size;\n"
+   "   uint stride_el;\n"
+   "   uint first_command;\n"
+   "   uint max_count;\n"
+   "   uint primitive;\n"
+   "   uint op;\n"
+   "};\n"
+   "vertex void kk_encode_counted(uint id [[vertex_id]],\n"
+   "                              constant kk_encode_args &a [[buffer(0)]])\n"
+   "{\n"
+   "   uint count = min(*(device const uint *)a.count, a.max_count);\n"
+   "   if (a.condition != 0u) {\n"
+   "      uint value = *(device const uint *)a.condition;\n"
+   "      if (a.op == 1u ? value != 0u : value == 0u)\n"
+   "         count = 0u;\n"
+   "   }\n"
+   "   if (id == 0u) {\n"
+   "      device uint *range = (device uint *)a.range;\n"
+   "      range[0] = a.first_command;\n"
+   "      range[1] = count;\n"
+   "   }\n"
+   "   if (id >= count)\n"
+   "      return;\n"
+   "   device const uint *in = (device const uint *)a.draws + id * a.stride_el;\n"
+   "   render_command draw(a.icb, a.first_command + id);\n"
+   "   primitive_type type = primitive_type(a.primitive);\n"
+   "   if (a.index_size == 0u) {\n"
+   "      draw.draw_primitives(type, in[2], in[0], in[1], in[3]);\n"
+   "      return;\n"
+   "   }\n"
+   "   uint first = min(in[2], a.index_count);\n"
+   "   uint n = min(in[0], a.index_count - first);\n"
+   "   if (a.index_size == 2u)\n"
+   "      draw.draw_indexed_primitives(type, n,\n"
+   "         (device const ushort *)a.indices + first, in[1], int(in[3]), in[4]);\n"
+   "   else\n"
+   "      draw.draw_indexed_primitives(type, n,\n"
+   "         (device const uint *)a.indices + first, in[1], int(in[3]), in[4]);\n"
+   "}\n";
+
+struct kk_encode_args {
+   uint64_t icb;
+   uint64_t draws;
+   uint64_t count;
+   uint64_t condition;
+   uint64_t range;
+   uint64_t indices;
+   uint32_t index_count;
+   uint32_t index_size;
+   uint32_t stride_el;
+   uint32_t first_command;
+   uint32_t max_count;
+   uint32_t primitive;
+   uint32_t op;
+};
+
+static_assert(KK_PREDICATE_EQ_ZERO == 1 && KK_PREDICATE_NEQ_ZERO == 2,
+              "kk_encode_counted tests the ops by value");
+
+static mtl_render_pipeline_state *
+kk_get_icb_pipeline(struct kk_device *dev, const struct kk_shader *vs)
+{
+   struct kk_icb_pipelines *cache = &dev->icb_pipelines;
+   const uint32_t sample_count =
+      vs->info.vs.has_ms ? vs->info.vs.sample_count : 0u;
+   mtl_render_pipeline_state *pipeline = NULL;
+
+   simple_mtx_lock(&cache->lock);
+   for (uint32_t i = 0; i < cache->count; i++) {
+      if (cache->entries[i].sample_count == sample_count &&
+          memcmp(cache->entries[i].rt_formats, vs->info.vs.rt_formats,
+                 sizeof(vs->info.vs.rt_formats)) == 0) {
+         pipeline = cache->entries[i].pipeline;
+         goto unlock;
+      }
+   }
+
+   if (cache->count == ARRAY_SIZE(cache->entries))
+      goto unlock;
+
+   if (!cache->function) {
+      mtl_library *library = mtl_new_library(
+         dev->mtl_compiler_handle, kk_icb_msl,
+         kk_device_physical(dev)->info.msl_version, MTL_MATH_MODE_SAFE,
+         MTL_MATH_FLOATING_POINT_FUNCTIONS_PRECISE);
+      if (!library)
+         goto unlock;
+      cache->function =
+         mtl_new_library_function_descriptor(library, "kk_encode_counted");
+      mtl_release(library);
+      if (!cache->function)
+         goto unlock;
+   }
+
+   mtl_render_pipeline_descriptor *descriptor =
+      mtl_new_render_pipeline_descriptor();
+   mtl_render_pipeline_descriptor_set_vertex_shader(descriptor, cache->function);
+   mtl_render_pipeline_descriptor_set_rasterization_enabled(descriptor, false);
+   mtl_render_pipeline_descriptor_set_input_primitive_topology(
+      descriptor, MTL_PRIMITIVE_TOPOLOGY_CLASS_POINT);
+   for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
+      if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
+         mtl_render_pipeline_descriptor_set_color_attachment_format(
+            descriptor, i, vs->info.vs.rt_formats[i]);
+   }
+   if (sample_count)
+      mtl_render_pipeline_descriptor_set_raster_sample_count(descriptor,
+                                                             sample_count);
+   pipeline = mtl_new_render_pipeline(dev->mtl_compiler_handle, descriptor);
+   mtl_release(descriptor);
+
+   if (pipeline) {
+      memcpy(cache->entries[cache->count].rt_formats, vs->info.vs.rt_formats,
+             sizeof(vs->info.vs.rt_formats));
+      cache->entries[cache->count].sample_count = sample_count;
+      cache->entries[cache->count].pipeline = pipeline;
+      cache->count++;
+   }
+
+unlock:
+   simple_mtx_unlock(&cache->lock);
+   return pipeline;
+}
+
+/* Counts below this record every possible draw: they cost little, and need no
+ * indirect command buffer. */
+#define KK_ICB_MIN_DRAWS 8
+
+/* Takes command_count consecutive commands of an indirect command buffer that
+ * lives as long as what the command buffer records. */
+static struct kk_icb *
+kk_cmd_alloc_icb_commands(struct kk_cmd_buffer *cmd, uint32_t command_count,
+                          uint32_t *first_command)
+{
+   if (!list_is_empty(&cmd->icbs)) {
+      struct kk_icb *icb = list_first_entry(&cmd->icbs, struct kk_icb, link);
+      if (icb->command_count - cmd->icb_offset >= command_count) {
+         *first_command = cmd->icb_offset;
+         cmd->icb_offset += command_count;
+         return icb;
+      }
+   }
+
+   struct kk_icb *icb =
+      kk_device_get_icb(kk_cmd_buffer_device(cmd), command_count);
+   if (icb == NULL)
+      return NULL;
+
+   list_add(&icb->link, &cmd->icbs);
+   *first_command = 0u;
+   cmd->icb_offset = command_count;
+   return icb;
+}
+
+/* Metal draws as many commands of an indirect command buffer as a buffer says,
+ * so counted draws cost what they draw instead of their maximum. The vertex
+ * stage of the render encoder that is open encodes them. Returns false, having
+ * recorded nothing, for draws that need more than that. */
+static bool
+kk_draw_counted(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+{
+   mtl_render_encoder *encoder = cmd->metal.render;
+   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+
+   if (data->predicate_count == 0 || KK_DEBUG(NO_ICB) ||
+       data->predicate_op[0] != KK_PREDICATE_GT_DRAW_ID ||
+       data->draw_count < KK_ICB_MIN_DRAWS)
+      return false;
+
+   /* Draws whose shaders read their number, or that compute has to prepare,
+    * are recorded one by one. */
+   if (encoder == NULL || vs == NULL || data->upload_mask ||
+       cmd->state.gfx.render.view_mask || requires_unroll(cmd, data) ||
+       mesa_prim_has_adjacency(data->prim))
+      return false;
+
+   mtl_render_pipeline_state *pipeline =
+      kk_get_icb_pipeline(kk_cmd_buffer_device(cmd), vs);
+   if (pipeline == NULL)
+      return false;
+
+   uint32_t first_command;
+   struct kk_icb *icb =
+      kk_cmd_alloc_icb_commands(cmd, data->draw_count, &first_command);
+   if (icb == NULL)
+      return false;
+
+   struct kk_encode_args args = {
+      .icb = icb->resource_id,
+      .draws = data->indirect_command.addr,
+      .count = data->predicate_addr[0],
+      .stride_el = data->indirect_command.stride / sizeof(uint32_t),
+      .first_command = first_command,
+      .max_count = data->draw_count,
+      .primitive = mesa_prim_to_mtl_primitive_type(data->prim),
+   };
+   if (data->predicate_count > 1) {
+      args.condition = data->predicate_addr[1];
+      args.op = data->predicate_op[1];
+   }
+   if (data->indexed) {
+      struct kk_addr_range index_range =
+         kk_sanitize_index_range(cmd, data->index_buffer);
+      args.indices = index_range.addr;
+      args.index_size = data->index_buffer_el_size_B;
+      args.index_count =
+         MIN2(index_range.range / data->index_buffer_el_size_B, UINT32_MAX);
+   }
+
+   struct kk_ptr range = kk_pool_alloc(cmd, 2u * sizeof(uint32_t), 4u);
+   if (unlikely(!range.gpu))
+      return false;
+   args.range = range.gpu;
+
+   struct kk_ptr args_gpu = kk_pool_upload(cmd, &args, sizeof(args), 8u);
+   if (unlikely(!args_gpu.gpu))
+      return false;
+
+   mtl_render_set_pipeline_state(encoder, pipeline);
+   mtl_set_address(cmd->argument_table, args_gpu.gpu, 0u);
+   mtl_draw_primitives(encoder, MTL_PRIMITIVE_TYPE_POINT, 0u, data->draw_count,
+                       1u, 0u);
+   mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_VERTEX, MTL_STAGE_VERTEX);
+
+   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
+   mtl_render_set_pipeline_state(encoder, vs->pipeline.gfx.render);
+
+   mtl_execute_commands_indirect(encoder, icb->handle, range.gpu);
+   return true;
+}
+
 static void
 kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 {
@@ -2334,6 +2578,9 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    data->restart_index = dyn->ia.primitive_restart_index;
    data->flatshade_first =
       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+
+   if (kk_draw_counted(cmd, data))
+      return;
 
    /* Convert to indirect and process predicates. Skip draw if we fail. */
    if (data->predicate_count > 0 && !kk_predicate_draws(cmd, data))

@@ -47,6 +47,7 @@ typedef void mtl_argument_table_descriptor;
 typedef void mtl_argument_table;
 typedef void mtl_commit_options;
 typedef void mtl_counter_heap;
+typedef void mtl_indirect_command_buffer;
 
 struct mtl_feedback_data;
 typedef void (*mtl_feedback_handler_callback)(struct mtl_feedback_data *data);

@@ -960,7 +960,8 @@ kk_get_device_properties(
 
    snprintf(properties->driverName, VK_MAX_DRIVER_NAME_SIZE, "KosmicKrisp");
    snprintf(properties->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
-            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1 "%s",
+            KK_DEBUG(NO_ICB) ? "" : " (counted draws: icb)");
 }
 
 static void

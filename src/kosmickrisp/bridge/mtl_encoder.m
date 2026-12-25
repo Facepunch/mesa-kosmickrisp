@@ -487,6 +487,18 @@ mtl_draw_indexed_primitives_indirect(mtl_render_encoder *encoder,
 }
 
 void
+mtl_execute_commands_indirect(mtl_render_encoder *encoder,
+                              mtl_indirect_command_buffer *icb,
+                              uint64_t range_addr)
+{
+   @autoreleasepool {
+      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+      [enc executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb
+                    indirectBuffer:range_addr];
+   }
+}
+
+void
 mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
                             mtl_counter_heap *heap, uint32_t index)
 {

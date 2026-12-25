@@ -10,6 +10,8 @@
 #include <Metal/MTL4CommandAllocator.h>
 #include <Metal/MTL4CommandBuffer.h>
 #include <Metal/MTL4Counters.h>
+#include <Metal/MTLDevice.h>
+#include <Metal/MTLIndirectCommandBuffer.h>
 
 void
 mtl_command_allocator_reset(mtl_command_allocator *allocator)
@@ -67,5 +69,39 @@ mtl_command_buffer_set_label(mtl_command_buffer *command_buffer,
    @autoreleasepool {
       id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)command_buffer;
       cb.label = @(label);
+   }
+}
+
+mtl_indirect_command_buffer *
+mtl_new_indirect_command_buffer(mtl_device *device, uint32_t max_commands)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTLIndirectCommandBufferDescriptor *desc =
+         [[MTLIndirectCommandBufferDescriptor new] autorelease];
+      desc.commandTypes =
+         MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+      desc.inheritPipelineState = YES;
+      desc.inheritBuffers = YES;
+      desc.inheritDepthStencilState = YES;
+      desc.inheritDepthBias = YES;
+      desc.inheritDepthClipMode = YES;
+      desc.inheritCullMode = YES;
+      desc.inheritFrontFacingWinding = YES;
+      desc.inheritTriangleFillMode = YES;
+      desc.maxVertexBufferBindCount = 0;
+      desc.maxFragmentBufferBindCount = 0;
+      return [dev newIndirectCommandBufferWithDescriptor:desc
+                                         maxCommandCount:max_commands
+                                                 options:MTLResourceStorageModePrivate];
+   }
+}
+
+uint64_t
+mtl_indirect_command_buffer_get_gpu_resource_id(mtl_indirect_command_buffer *icb)
+{
+   @autoreleasepool {
+      id<MTLIndirectCommandBuffer> buf = (id<MTLIndirectCommandBuffer>)icb;
+      return buf.gpuResourceID._impl;
    }
 }
