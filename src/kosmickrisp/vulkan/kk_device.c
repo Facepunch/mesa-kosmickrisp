@@ -337,6 +337,10 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
       mtl_start_gpu_capture(dev->mtl_handle, capture_directory);
    }
 
+   simple_mtx_init(&dev->icb_pool.lock, mtx_plain);
+   list_inithead(&dev->icb_pool.free);
+   simple_mtx_init(&dev->icb_pipelines.lock, mtx_plain);
+
    *pDevice = kk_device_to_handle(dev);
 
    return VK_SUCCESS;
@@ -362,6 +366,91 @@ fail_init:
 fail_alloc:
    vk_free(&dev->vk.alloc, dev);
    return result;
+}
+
+static void
+kk_icb_destroy(struct kk_device *dev, struct kk_icb *icb)
+{
+   simple_mtx_lock(&dev->residency_set.mutex);
+   mtl_residency_set_remove_allocation(dev->residency_set.handle, icb->handle);
+   simple_mtx_unlock(&dev->residency_set.mutex);
+   mtl_release(icb->handle);
+   vk_free(&dev->vk.alloc, icb);
+}
+
+static void
+kk_device_finish_icbs(struct kk_device *dev)
+{
+   list_for_each_entry_safe(struct kk_icb, icb, &dev->icb_pool.free, link)
+      kk_icb_destroy(dev, icb);
+   simple_mtx_destroy(&dev->icb_pool.lock);
+
+   struct kk_icb_pipelines *cache = &dev->icb_pipelines;
+   for (uint32_t i = 0; i < cache->count; i++)
+      mtl_release(cache->entries[i].pipeline);
+   if (cache->function)
+      mtl_release(cache->function);
+   simple_mtx_destroy(&cache->lock);
+}
+
+struct kk_icb *
+kk_device_get_icb(struct kk_device *dev, uint32_t command_count)
+{
+   struct kk_icb_pool *pool = &dev->icb_pool;
+   struct kk_icb *icb = NULL;
+
+   simple_mtx_lock(&pool->lock);
+   list_for_each_entry(struct kk_icb, free, &pool->free, link) {
+      if (free->command_count >= command_count &&
+          (!icb || free->command_count < icb->command_count))
+         icb = free;
+   }
+   if (icb) {
+      list_del(&icb->link);
+      pool->free_commands -= icb->command_count;
+   }
+   simple_mtx_unlock(&pool->lock);
+   if (icb)
+      return icb;
+
+   icb = vk_zalloc(&dev->vk.alloc, sizeof(*icb), 8,
+                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (icb == NULL)
+      return NULL;
+
+   icb->command_count =
+      MAX2(KK_ICB_COMMANDS, util_next_power_of_two(command_count));
+   icb->handle =
+      mtl_new_indirect_command_buffer(dev->mtl_handle, icb->command_count);
+   if (icb->handle == NULL) {
+      vk_free(&dev->vk.alloc, icb);
+      return NULL;
+   }
+   icb->resource_id =
+      mtl_indirect_command_buffer_get_gpu_resource_id(icb->handle);
+   simple_mtx_lock(&dev->residency_set.mutex);
+   mtl_residency_set_add_allocation(dev->residency_set.handle, icb->handle);
+   simple_mtx_unlock(&dev->residency_set.mutex);
+
+   return icb;
+}
+
+void
+kk_device_return_icb(struct kk_device *dev, struct kk_icb *icb)
+{
+   struct kk_icb_pool *pool = &dev->icb_pool;
+
+   simple_mtx_lock(&pool->lock);
+   const bool keep =
+      icb->command_count <= KK_ICB_MAX_FREE_COMMANDS - pool->free_commands;
+   if (keep) {
+      list_add(&icb->link, &pool->free);
+      pool->free_commands += icb->command_count;
+   }
+   simple_mtx_unlock(&pool->lock);
+
+   if (!keep)
+      kk_icb_destroy(dev, icb);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -393,6 +482,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       kk_queue_finish(dev, &dev->queue);
       dev->has_queue = false;
    }
+
+   kk_device_finish_icbs(dev);
 
    /* Release the residency set last once all BOs are released. */
    mtl_release(dev->residency_set.handle);

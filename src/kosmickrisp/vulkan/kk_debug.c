@@ -11,6 +11,7 @@ const struct debug_named_value debug_flags[] = {
    {"nir", KK_DEBUG_NIR},
    {"msl", KK_DEBUG_MSL},
    {"force_robustness", KK_DEBUG_FORCE_ROBUSTNESS},
+   {"no_icb", KK_DEBUG_NO_ICB},
    {NULL, 0},
 };
 

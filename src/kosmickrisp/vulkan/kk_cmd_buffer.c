@@ -48,6 +48,12 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
 
    kk_cmd_pool_free_bo_list(pool, &cmd->uploader.bos);
 
+   list_for_each_entry_safe(struct kk_icb, icb, &cmd->icbs, link) {
+      list_del(&icb->link);
+      kk_device_return_icb(dev, icb);
+   }
+   cmd->icb_offset = 0;
+
    /* Release all BOs used as descriptor buffers for submissions */
    util_dynarray_foreach(&cmd->large_bos, struct kk_bo *, bo) {
       kk_destroy_bo(dev, *bo);
@@ -146,6 +152,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
       &cmd->state.gfx._dynamic_sl;
 
    list_inithead(&cmd->uploader.bos);
+   list_inithead(&cmd->icbs);
 
    *cmd_buffer_out = &cmd->vk;
 

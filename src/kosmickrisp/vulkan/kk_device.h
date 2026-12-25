@@ -13,6 +13,7 @@
 #include "kk_query_table.h"
 #include "kk_queue.h"
 
+#include "kosmickrisp/bridge/mtl_format.h"
 #include "kosmickrisp/bridge/mtl_types.h"
 
 #include "kosmickrisp/clc/kk_precompiled_shader.h"
@@ -76,6 +77,39 @@ struct kk_precompiled_cache {
    struct kk_precompiled_shader shaders[LIBKK_NUM_PROGRAMS];
 };
 
+/* Suballocate consecutive ranges. Larger draw lists get their own buffer. */
+#define KK_ICB_COMMANDS 4096
+
+/* Limit retained memory by command capacity, not the number of buffers. */
+#define KK_ICB_MAX_FREE_COMMANDS 65536
+
+struct kk_icb {
+   mtl_indirect_command_buffer *handle;
+   uint64_t resource_id;
+   uint32_t command_count;
+
+   /** Link in kk_icb_pool::free or kk_cmd_buffer::icbs */
+   struct list_head link;
+};
+
+struct kk_icb_pool {
+   simple_mtx_t lock;
+   struct list_head free;
+   uint32_t free_commands;
+};
+
+/* Metal requires the encoding pipeline to match the active render targets. */
+struct kk_icb_pipelines {
+   simple_mtx_t lock;
+   mtl_function_descriptor *function;
+   uint32_t count;
+   struct {
+      enum mtl_pixel_format rt_formats[MAX_DRAW_BUFFERS];
+      uint32_t sample_count;
+      mtl_render_pipeline_state *pipeline;
+   } entries[16];
+};
+
 struct kk_device {
    struct vk_device vk;
 
@@ -103,6 +137,9 @@ struct kk_device {
    /* Geomtry heap */
    struct kk_bo *heap;
    util_once_flag heap_init_once;
+
+   struct kk_icb_pool icb_pool;
+   struct kk_icb_pipelines icb_pipelines;
 };
 
 VK_DEFINE_HANDLE_CASTS(kk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
@@ -117,6 +154,8 @@ VkResult kk_device_init_meta(struct kk_device *dev);
 void kk_device_finish_meta(struct kk_device *dev);
 VkResult kk_device_init_lib(struct kk_device *dev);
 void kk_device_finish_lib(struct kk_device *dev);
+struct kk_icb *kk_device_get_icb(struct kk_device *dev, uint32_t command_count);
+void kk_device_return_icb(struct kk_device *dev, struct kk_icb *icb);
 void kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap);
 void kk_device_remove_heap_from_residency_set(struct kk_device *dev,
                                               mtl_heap *heap);
